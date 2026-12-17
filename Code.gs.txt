@@ -1,0 +1,956 @@
+/**
+ * 운동 기록 - 주차 이동 / 저장
+ * 이번 주 탭
+ *   H2 체크박스: 저장 (1분 안에 두 번 눌러야 저장). 보고 있는 주차에 덮어써서 저장됨
+ *   B3 체크박스: ◀ 이전 주 불러오기
+ *   C3 체크박스: 다음 주 ▶ 불러오기 (마지막 기록 다음 주 = 빈 새 주)
+ *   B2: 주차 숫자를 직접 바꿔도 그 주를 불러옴
+ *   H4, H14, H22, H31: Day별 날짜
+ * 저장 안 한 변경이 있으면 이동하지 않음
+ * 컴퓨터에서는 메뉴 "운동 기록"으로도 가능
+ * 이번 주 탭은 보조 운동 첫 세트만 보여줌. 2세트부터는 웹앱에서 적고, 여기서 저장해도 지워지지 않음
+ */
+
+const INPUT = '이번 주';
+const LOG = '기록';
+const ACC = '보조 기록';
+const JOURNAL = '일지';        // 컨디션, 보조 노트, 디로드 주차 (없으면 자동으로 만듦)
+const PROG = '프로그램';        // 앱의 Day별 종목과 기본 세트 수는 이 탭에서 읽음
+const EXLIST = '운동 목록';    // 보조 운동 고르는 목록 (없으면 자동으로 만듦)
+const J_LIST = '그날 보조 운동';
+const ACC_COLS = 10;           // 보조 기록 열 수 (J열 = 세트)
+const WEEK = 'B2';
+const SAVE_CHECK = 'H2';
+const PREV_CHECK = 'B3';
+const NEXT_CHECK = 'C3';
+const STATUS = 'E3';
+const PENDING = 'K2';
+const CONFIRM_MS = 60 * 1000;
+const FIRST_ROW = 6;
+const LAST_ROW = 36;
+const DAY_HEADER = { 1: 'H4', 2: 'H14', 3: 'H22', 4: 'H31' };
+// 탑세트 줄과 그 밑 백오프 줄 (백오프 무게/횟수는 수식으로 자동 계산)
+// Day 3(터치앤고 벤치)는 탑세트 없이 4세트를 같은 방식으로 해서 제외
+const BLOCKS = [
+  { top: 6, backs: [7, 8, 9] },
+  { top: 16, backs: [17, 18, 19] },
+  { top: 33, backs: [34, 35, 36] }
+];
+const CLEAR_RANGES = [
+  'C6:E12', 'H6:H12', 'C16:E20', 'H16:H20',
+  'C24:E29', 'H24:H29', 'C33:E36', 'H33:H36',
+  'H4', 'H14', 'H22', 'H31'
+];
+
+/* ---------- 트리거 / 메뉴 ---------- */
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('운동 기록')
+    .addItem('저장', 'menuSave')
+    .addItem('◀ 이전 주', 'prevWeek')
+    .addItem('다음 주 ▶', 'nextWeek')
+    .addSeparator()
+    .addItem('앱 연결 코드 만들기', 'menuConnect')
+    .addItem('앱 연결 끊기 (키 새로 만들기)', 'menuResetKey')
+    .addToUi();
+}
+
+function onEdit(e) {
+  const range = e.range;
+  const sheet = range.getSheet();
+  if (sheet.getName() !== INPUT) return;
+  const a1 = range.getA1Notation();
+
+  if (a1 === WEEK) {
+    const oldWeek = Number(e.oldValue);
+    const newWeek = Number(range.getValue());
+    if (!oldWeek || !newWeek) { range.setValue(oldWeek || 1); return; }
+    goToWeek_(oldWeek, newWeek);
+    return;
+  }
+  if (a1 !== SAVE_CHECK && a1 !== PREV_CHECK && a1 !== NEXT_CHECK) return;
+  range.setValue(false); // 켜지든 꺼지든 누른 것으로 침
+  if (a1 === PREV_CHECK) { prevWeek(); return; }
+  if (a1 === NEXT_CHECK) { nextWeek(); return; }
+
+  const cell = sheet.getRange(PENDING);
+  const parts = String(cell.getValue() || '').split('|');
+  const now = Date.now();
+  if (parts[0] === 'save' && now - Number(parts[1]) < CONFIRM_MS) {
+    cell.clearContent();
+    saveWeek();
+  } else {
+    cell.setValue('save|' + now);
+    status_(currentWeek_() + '주차에 저장할까? 1분 안에 저장을 한 번 더 누르면 저장돼.');
+  }
+}
+
+function menuSave() {
+  const ui = SpreadsheetApp.getUi();
+  const w = currentWeek_();
+  if (ui.alert('저장', w + '주차 기록으로 저장할까?', ui.ButtonSet.YES_NO) === ui.Button.YES) saveWeek();
+}
+
+function prevWeek() { const w = currentWeek_(); goToWeek_(w, w - 1); }
+function nextWeek() { const w = currentWeek_(); goToWeek_(w, w + 1); }
+
+/* ---------- 공통 ---------- */
+
+function input_() { return SpreadsheetApp.getActive().getSheetByName(INPUT); }
+function status_(msg) { input_().getRange(STATUS).setValue(msg); }
+function currentWeek_() { return Number(input_().getRange(WEEK).getValue()) || 1; }
+
+function num_(v) { return v === '' || v === null ? '' : String(Number(v)); }
+function day_(v) { return v instanceof Date ? Utilities.formatDate(v, 'GMT', 'yyyy-MM-dd') : ''; }
+function dayNum_(s) { return Number(String(s).replace('Day', '').trim()); }
+
+function readTable_(sheet, cols) {
+  const values = sheet.getRange(2, 1, Math.max(sheet.getLastRow() - 1, 1), cols).getValues();
+  return values.filter(function (r) { return r[0] !== '' && r[0] !== null; });
+}
+
+function maxWeek_() {
+  const rows = readTable_(SpreadsheetApp.getActive().getSheetByName(LOG), 1);
+  return rows.reduce(function (m, r) { return Math.max(m, Number(r[0])); }, 0);
+}
+
+/* 처음 한 번: 보조 기록에 세트 열, 일지 탭, 관련 수식을 준비함. 이미 돼 있으면 아무것도 안 함 */
+function ensureSetup_() {
+  const ss = SpreadsheetApp.getActive();
+  if (!ss.getSheetByName(JOURNAL)) {
+    const j = ss.insertSheet(JOURNAL, ss.getSheets().length);
+    j.getRange(1, 1, 1, 8).setValues([['주차', '주 시작일', '날짜', '운동일', '컨디션', '보조 노트', '', '디로드 주차']]);
+    j.getRange(1, 1, 1, 8).setFontWeight('bold');
+    j.getRange('B2:C').setNumberFormat('yyyy-mm-dd');
+    j.getRange(2, 8, 2, 1).setValues([[11], [19]]);
+    j.setFrozenRows(1);
+    j.setColumnWidth(6, 420);
+  }
+  const js = ss.getSheetByName(JOURNAL);
+  if (js.getRange('G1').getValue() !== J_LIST) js.getRange('G1').setValue(J_LIST).setFontWeight('bold');
+  if (!ss.getSheetByName(EXLIST)) {
+    const x = ss.insertSheet(EXLIST, ss.getSheets().length);
+    const seed = [], seen = {};
+    const add = function (name, t1, t2) { if (name && !seen[name]) { seen[name] = true; seed.push([name, t1 || '', t2 || '']); } };
+    program_().forEach(function (p) { p.items.forEach(function (it) { if (it.type === 'acc') add(it.name, it.t1, it.t2); }); });
+    add('페이스풀', '어깨', '');
+    add('스미스 스쿼트', '앞벅지', '엉덩이');
+    readTable_(ss.getSheetByName(ACC), 5).forEach(function (r) { add(String(r[4])); });
+    x.getRange(1, 1, 1, 3).setValues([['종목', '주 타깃', '보조 타깃']]);
+    x.getRange(1, 1, 1, 3).setFontWeight('bold');
+    x.getRange(2, 1, seed.length, 3).setValues(seed);
+    x.setFrozenRows(1);
+    x.setColumnWidth(1, 200);
+  }
+  const acc = ss.getSheetByName(ACC);
+  if (acc.getMaxColumns() < ACC_COLS) acc.insertColumnsAfter(acc.getMaxColumns(), ACC_COLS - acc.getMaxColumns());
+  if (acc.getRange('J1').getValue() === '세트') return;
+
+  // 예전 기록은 전부 첫 세트
+  const last = acc.getLastRow();
+  if (last > 1) {
+    const weeks = acc.getRange(2, 1, last - 1, 1).getValues();
+    acc.getRange(2, 10, last - 1, 1).setValues(weeks.map(function (r) { return [r[0] === '' ? '' : 1]; }));
+  }
+  // 이번 주 탭의 보조 "지난주" 칸: 지난 기록의 첫 세트만
+  const sh = input_();
+  sh.getRange(FIRST_ROW, 1, LAST_ROW - FIRST_ROW + 1, 11).getValues().forEach(function (r, i) {
+    if (r[10] !== 'acc') return;
+    const n = FIRST_ROW + i;
+    sh.getRange('G' + n).setFormula("=IFERROR(CHOOSEROWS(FILTER('보조 기록'!$F$2:$F&\" × \"&'보조 기록'!$G$2:$G," +
+      "'보조 기록'!$E$2:$E=$A" + n + ",'보조 기록'!$J$2:$J=1,'보조 기록'!$A$2:$A<$B$2),-1),\"-\")");
+  });
+  // 대시보드 보조 종목: 최근 기록은 첫 세트, 기록 횟수는 세트 수가 아니라 운동한 횟수
+  const dash = ss.getSheetByName('대시보드');
+  for (let n = 18; n <= 40; n++) {
+    if (dash.getRange('D' + n).getFormula().indexOf('=COUNTIF(') !== 0) continue;
+    dash.getRange('B' + n).setFormula("=IFERROR(CHOOSEROWS(FILTER('보조 기록'!$F$2:$F&\"kg × \"&'보조 기록'!$G$2:$G&\"회\"," +
+      "'보조 기록'!$E$2:$E=$A" + n + ",'보조 기록'!$J$2:$J=1),-1),\"-\")");
+    dash.getRange('D' + n).setFormula("=COUNTIFS('보조 기록'!$E$2:$E,$A" + n + ",'보조 기록'!$J$2:$J,1)");
+  }
+  acc.getRange('I1').copyTo(acc.getRange('J1'), { formatOnly: true });
+  acc.getRange('J1').setValue('세트');
+}
+
+function accTable_() { ensureSetup_(); return readTable_(SpreadsheetApp.getActive().getSheetByName(ACC), ACC_COLS); }
+function setNo_(v) { return Number(v) || 1; }
+
+/* 이번 주 탭에 칸이 있는 기록인지 (없는 건 웹앱에서만 보이고, 시트에서 저장해도 그대로 둠) */
+function formSlots_() {
+  const slots = {};
+  input_().getRange(FIRST_ROW, 1, LAST_ROW - FIRST_ROW + 1, 11).getValues().forEach(function (r) {
+    if (r[10] === 'main') slots['main|' + r[8] + '|' + r[0] + '|' + Number(r[1])] = true;
+    if (r[10] === 'acc') slots['acc|' + r[8] + '|' + r[0] + '|1'] = true;
+  });
+  return {
+    main: function (r) { return !!slots['main|' + dayNum_(r[3]) + '|' + r[4] + '|' + Number(r[5])]; },
+    acc: function (r) { return !!slots['acc|' + dayNum_(r[3]) + '|' + r[4] + '|' + setNo_(r[9])]; }
+  };
+}
+
+/* 폼 내용을 정규화된 문자열로 (변경 여부 비교용) */
+function formKey_() {
+  const sh = input_();
+  const rows = sh.getRange(FIRST_ROW, 1, LAST_ROW - FIRST_ROW + 1, 11).getValues();
+  const out = [];
+  rows.forEach(function (r) {
+    if (r[10] !== 'main' && r[10] !== 'acc') return; // 머리글 줄 제외
+    // 저장 기준과 같게: 메인은 무게·횟수·RPE, 보조는 무게·횟수가 있어야 기록으로 봄
+    if (r[2] === '' || r[3] === '') return;
+    if (r[10] === 'main' && r[4] === '') return;
+    out.push([r[8], r[0], r[10] === 'main' ? r[1] : '', num_(r[2]), num_(r[3]),
+      num_(r[4]), String(r[7] || '')].join('|'));
+  });
+  Object.keys(DAY_HEADER).forEach(function (d) {
+    const v = sh.getRange(DAY_HEADER[d]).getValue();
+    if (v instanceof Date) out.push('date|' + d + '|' + day_(v));
+  });
+  return out.sort().join('\n');
+}
+
+/* 기록에 저장된 주차 내용을 같은 형식 문자열로 */
+function logKey_(week) {
+  const ss = SpreadsheetApp.getActive();
+  const out = [];
+  const dates = {};
+  const slot = formSlots_();
+  readTable_(ss.getSheetByName(LOG), 12).forEach(function (r) {
+    if (Number(r[0]) !== week) return;
+    const d = dayNum_(r[3]);
+    if (slot.main(r)) out.push([d, r[4], r[5], num_(r[6]), num_(r[7]), num_(r[8]), String(r[10] || '')].join('|'));
+    if (r[2] instanceof Date && !dates[d]) dates[d] = day_(r[2]);
+  });
+  accTable_().forEach(function (r) {
+    if (Number(r[0]) !== week) return;
+    const d = dayNum_(r[3]);
+    if (slot.acc(r)) out.push([d, r[4], '', num_(r[5]), num_(r[6]), num_(r[8]), String(r[7] || '')].join('|'));
+    if (r[2] instanceof Date && !dates[d]) dates[d] = day_(r[2]);
+  });
+  Object.keys(dates).forEach(function (d) { out.push('date|' + d + '|' + dates[d]); });
+  return out.sort().join('\n');
+}
+
+/* 백오프 무게/횟수 자동 계산 수식 다시 넣기 */
+function restoreBackoffFormulas_(sh) {
+  BLOCKS.forEach(function (b) {
+    const t = b.top;
+    b.backs.forEach(function (r) {
+      sh.getRange('D' + r).setFormula(
+        '=IF($F$' + t + '="","",IFERROR(CHOOSEROWS(FILTER(기록!$H$2:$H,기록!$A$2:$A=$B$2-1,' +
+        '기록!$E$2:$E=$A' + r + ',기록!$F$2:$F=$B' + r + '),1),3))');
+      sh.getRange('C' + r).setFormula(
+        '=IF(OR($F$' + t + '="",D' + r + '=""),"",FLOOR($F$' + t + '/(1+(D' + r + '+10-사용법!$B$30)/30),2.5))');
+    });
+  });
+}
+
+/* ---------- 이동 ---------- */
+
+function goToWeek_(fromWeek, toWeek) {
+  const sh = input_();
+  const last = maxWeek_();
+  if (toWeek < 1 || toWeek > last + 1) {
+    sh.getRange(WEEK).setValue(fromWeek);
+    status_(toWeek < 1 ? '첫 주차야.' : (last + 1) + '주차가 마지막(새 주)이야.');
+    return;
+  }
+  if (formKey_() !== logKey_(fromWeek)) {
+    sh.getRange(WEEK).setValue(fromWeek);
+    status_(fromWeek + '주차에 저장 안 한 변경이 있어. 저장하거나 지운 다음 이동해줘.');
+    return;
+  }
+  loadWeek_(toWeek);
+}
+
+function loadWeek_(week) {
+  const ss = SpreadsheetApp.getActive();
+  const sh = input_();
+  sh.getRangeList(CLEAR_RANGES).clearContent();
+  sh.getRange(PENDING).clearContent();
+  sh.getRange(WEEK).setValue(week);
+  restoreBackoffFormulas_(sh);
+  SpreadsheetApp.flush();
+
+  const rows = sh.getRange(FIRST_ROW, 1, LAST_ROW - FIRST_ROW + 1, 11).getValues();
+  const findRow = function (type, day, name, set) {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r[10] !== type || Number(r[8]) !== day || r[0] !== name) continue;
+      if (type === 'main' && Number(r[1]) !== Number(set)) continue;
+      return FIRST_ROW + i;
+    }
+    return 0;
+  };
+  const dates = {};
+  let n = 0;
+  readTable_(ss.getSheetByName(LOG), 12).forEach(function (r) {
+    if (Number(r[0]) !== week) return;
+    const d = dayNum_(r[3]);
+    const row = findRow('main', d, r[4], r[5]);
+    if (row) {
+      sh.getRange(row, 3, 1, 3).setValues([[r[6], r[7], r[8]]]);
+      if (r[10] !== '') sh.getRange(row, 8).setValue(r[10]);
+      n++;
+    }
+    if (r[2] instanceof Date && !dates[d]) dates[d] = r[2];
+  });
+  accTable_().forEach(function (r) {
+    if (Number(r[0]) !== week) return;
+    const d = dayNum_(r[3]);
+    const row = setNo_(r[9]) === 1 ? findRow('acc', d, r[4], null) : 0;
+    if (row) {
+      sh.getRange(row, 3, 1, 3).setValues([[r[5], r[6], r[8] === undefined ? '' : r[8]]]);
+      if (r[7] !== '') sh.getRange(row, 8).setValue(r[7]);
+      n++;
+    }
+    if (r[2] instanceof Date && !dates[d]) dates[d] = r[2];
+  });
+  Object.keys(dates).forEach(function (d) { sh.getRange(DAY_HEADER[d]).setValue(dates[d]); });
+  SpreadsheetApp.flush();
+  status_(n ? week + '주차 기록을 불러왔어.' : week + '주차는 새 주야. 적고 저장을 두 번 누르면 돼.');
+}
+
+/* ---------- 저장 ---------- */
+
+function saveWeek() {
+  const ss = SpreadsheetApp.getActive();
+  const sh = input_();
+  const log = ss.getSheetByName(LOG);
+  const acc = ss.getSheetByName(ACC);
+  const week = currentWeek_();
+  const weekStart = sh.getRange('D2').getValue();
+  const rows = sh.getRange(FIRST_ROW, 1, LAST_ROW - FIRST_ROW + 1, 11).getValues();
+
+  const mainNew = [], accNew = [];
+  rows.forEach(function (r) {
+    const name = r[0], set = r[1], w = r[2], reps = r[3], rpe = r[4];
+    const memo = r[7], day = r[8], type = r[10];
+    if (type !== 'main' && type !== 'acc') return; // 머리글 줄 제외
+    if (!name || w === '' || reps === '') return;
+    const date = sh.getRange(DAY_HEADER[day]).getValue();
+    const d = date instanceof Date ? date : '';
+    if (type === 'main') {
+      if (rpe === '') return;
+      mainNew.push([week, weekStart, d, 'Day ' + day, name, set, w, reps, rpe, memo]);
+    } else {
+      accNew.push([week, weekStart, d, 'Day ' + day, name, w, reps, memo, rpe, 1]);
+    }
+  });
+
+  // 이 탭에 칸이 없는 기록(보조 2세트 이후, 추가 세트, 다른 보조 종목)은 그대로 둠
+  const slot = formSlots_();
+  readTable_(log, 12).forEach(function (r) {
+    if (Number(r[0]) === week && !slot.main(r)) mainNew.push(r.slice(0, 9).concat([r[10]]));
+  });
+  accTable_().forEach(function (r) {
+    if (Number(r[0]) === week && !slot.acc(r)) accNew.push(r.slice(0, ACC_COLS));
+  });
+
+  writeWeek_(week, mainNew, accNew);
+
+  SpreadsheetApp.flush();
+  const time = Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'M/d HH:mm');
+  if (!mainNew.length && !accNew.length) {
+    status_(week + '주차 기록을 비웠어 (' + time + ').');
+  } else {
+    status_(week + '주차 저장 완료: 메인 ' + mainNew.length + '세트, 보조 ' + accNew.length + '세트 (' + time + '). 다음 주 ▶로 넘어가면 돼.');
+  }
+}
+
+/* 기록/보조 기록에서 week 주차를 지우고 새 행으로 바꿔 넣음 (주차·Day·세트 순 정렬)
+   mainNew: [주차, 주시작, 날짜, 'Day n', 종목, 세트, 무게, 횟수, RPE, 메모]
+   accNew : [주차, 주시작, 날짜, 'Day n', 종목, 무게, 횟수, 메모, RPE, 세트] */
+function writeWeek_(week, mainNew, accNew, onlyDay) {
+  const hit = function (r) { return Number(r[0]) === week && (!onlyDay || dayNum_(r[3]) === onlyDay); };
+  ensureSetup_();
+  const ss = SpreadsheetApp.getActive();
+  const log = ss.getSheetByName(LOG);
+  const acc = ss.getSheetByName(ACC);
+  // 기록: A:I + K:L(메모) / J는 수식이라 건드리지 않음
+  const logLast = Math.max(log.getLastRow(), 2);
+  const logAI = log.getRange(2, 1, logLast - 1, 9).getValues();
+  const logKL = log.getRange(2, 11, logLast - 1, 2).getValues();
+  let logRows = [];
+  logAI.forEach(function (r, i) {
+    if (r[0] === '' || r[0] === null || hit(r)) return;
+    logRows.push(r.concat([logKL[i][0], logKL[i][1]]));
+  });
+  mainNew.forEach(function (r) { logRows.push(r.slice(0, 9).concat([r[9], ''])); });
+  logRows.sort(function (a, b) {
+    return (Number(a[0]) - Number(b[0])) || (dayNum_(a[3]) - dayNum_(b[3])) || (Number(a[5]) - Number(b[5]));
+  });
+  log.getRange(2, 1, logLast - 1, 9).clearContent();
+  log.getRange(2, 11, logLast - 1, 2).clearContent();
+  if (logRows.length) {
+    log.getRange(2, 1, logRows.length, 9).setValues(logRows.map(function (r) { return r.slice(0, 9); }));
+    log.getRange(2, 11, logRows.length, 2).setValues(logRows.map(function (r) { return r.slice(9, 11); }));
+  }
+
+  // 보조 기록: A:J (주차 → Day → 프로그램 순서 → 세트)
+  const accLast = Math.max(acc.getLastRow(), 2);
+  let accRows = acc.getRange(2, 1, accLast - 1, ACC_COLS).getValues().filter(function (r) {
+    return r[0] !== '' && r[0] !== null && !hit(r);
+  });
+  accRows = accRows.concat(accNew);
+  accRows.sort(function (a, b) {
+    return (Number(a[0]) - Number(b[0])) || (dayNum_(a[3]) - dayNum_(b[3])) ||
+      (itemOrder_(a) - itemOrder_(b)) || (a[4] < b[4] ? -1 : a[4] > b[4] ? 1 : 0) || (setNo_(a[9]) - setNo_(b[9]));
+  });
+  acc.getRange(2, 1, accLast - 1, ACC_COLS).clearContent();
+  if (accRows.length) acc.getRange(2, 1, accRows.length, ACC_COLS).setValues(accRows);
+}
+
+function itemOrder_(r) {
+  const p = program_().filter(function (x) { return x.day === dayNum_(r[3]); })[0];
+  const i = p ? p.items.map(function (it) { return it.name; }).indexOf(r[4]) : -1;
+  return i < 0 ? 99 : i;
+}
+
+/* =====================================================================
+   웹앱 (아이폰 홈 화면용)
+   화면 파일은 GitHub Pages의 index.html에 있고, 여기는 시트에 읽고 쓰는 일만 함
+   ===================================================================== */
+
+const MAIN_LIFTS = ['스쿼트', '정지 벤치', '터치앤고 벤치', '데드리프트'];
+
+const PARTS = ['가슴', '등', '어깨', '삼두', '이두', '앞벅지', '뒷벅지', '엉덩이', '종아리', '복근'];
+
+/* 프로그램 탭 읽기: [{day, title, items:[{name, sets, type, t1, t2, row}]}] */
+let programCache_ = null;
+function program_() {
+  if (programCache_) return programCache_;
+  const sh = SpreadsheetApp.getActive().getSheetByName(PROG);
+  const days = [];
+  let cur = null;
+  sh.getRange(1, 1, sh.getLastRow(), 6).getValues().forEach(function (r, i) {
+    const m = String(r[0]).match(/^Day\s*(\d+)/);
+    if (m) {
+      const part = String(r[0]).split('·').map(function (s) { return s.trim(); });
+      cur = { day: Number(m[1]), title: 'Day ' + m[1] + (part.length > 1 ? ' · ' + part[part.length - 1] : ''), items: [] };
+      days.push(cur);
+      return;
+    }
+    const name = String(r[1]).trim();
+    if (!cur || !name || !(Number(r[0]) > 0)) return;
+    cur.items.push({ name: name, sets: Math.max(1, Number(r[2]) || 3), type: MAIN_LIFTS.indexOf(name) >= 0 ? 'main' : 'acc',
+      t1: String(r[4]).trim(), t2: String(r[5]).trim(), row: i + 1 });
+  });
+  if (!days.length) throw new Error('프로그램 탭을 못 읽었어');
+  programCache_ = days;
+  return days;
+}
+function accNames_(day) {
+  const p = program_().filter(function (x) { return x.day === day; })[0];
+  return p ? p.items.filter(function (it) { return it.type === 'acc'; }).map(function (it) { return it.name; }) : [];
+}
+
+/* ---------- 운동 목록 ---------- */
+function exercises_() {
+  ensureSetup_();
+  return readTable_(SpreadsheetApp.getActive().getSheetByName(EXLIST), 3)
+    .map(function (r) { return { name: String(r[0]).trim(), t1: String(r[1]).trim(), t2: String(r[2]).trim() }; });
+}
+/* 같은 이름(띄어쓰기 무시)이 있으면 새로 만들지 않고 있는 걸 돌려줌 */
+function apiAddExercise(name, part) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    name = String(name || '').replace(/[\/|\n]/g, ' ').replace(/^[\s=+\-@']+/, '').replace(/\s+/g, ' ').trim().slice(0, 30);
+    if (!name) throw new Error('이름이 비어 있어');
+    const key = function (s) { return s.replace(/\s/g, '').toLowerCase(); };
+    if (MAIN_LIFTS.some(function (m) { return key(m) === key(name); })) throw new Error('메인 종목은 보조로 못 넣어');
+    const same = exercises_().filter(function (x) { return key(x.name) === key(name); })[0];
+    if (!same) {
+      const x = SpreadsheetApp.getActive().getSheetByName(EXLIST);
+      x.getRange(x.getLastRow() + 1, 1, 1, 3).setValues([[name, PARTS.indexOf(part) >= 0 ? part : '', '']]);
+      SpreadsheetApp.flush();
+    }
+    return { name: same ? same.name : name, existed: !!same, exercises: exercises_() };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* 보조 종목 하나: 이번 주 기록 + 마지막으로 했던 기록 */
+function buildAcc_(name, day, week, accRows, deloads) {
+  const rows = accRows.filter(function (r) { return r[4] === name; });
+  const cur = {}, before = [];
+  rows.forEach(function (r) {
+    const w = Number(r[0]), d = dayNum_(r[3]);
+    if (w === week && d === day) cur[setNo_(r[9])] = r;
+    else if (w < week) before.push(r);
+  });
+  // 같은 Day에 한 가장 최근 기록, 없으면 다른 Day의 가장 최근 기록
+  const lastOf = function (list) {
+    const sameDay = list.filter(function (r) { return dayNum_(r[3]) === day; });
+    const use = sameDay.length ? sameDay : list;
+    let best = null;
+    use.forEach(function (r) {
+      const k = Number(r[0]) * 10 + dayNum_(r[3]);
+      if (!best || k > best.k) best = { k: k, week: Number(r[0]), sets: {} };
+      if (k === best.k) best.sets[setNo_(r[9])] = r;
+    });
+    return best;
+  };
+  const last = lastOf(before);
+  // 세트 수는 지난번에 한 만큼 이어감 (디로드 주는 건너뜀, 프로그램 세트 수보다 줄지는 않음)
+  const carry = lastOf(before.filter(function (r) { return deloads.indexOf(Number(r[0])) < 0; }));
+  const maxKey = function (o) { return Math.max.apply(null, [0].concat(Object.keys(o).map(Number))); };
+  const p = program_().filter(function (x) { return x.day === day; })[0];
+  const inProg = p ? p.items.filter(function (it) { return it.name === name; })[0] : null;
+  const n = Math.max(inProg ? inProg.sets : 3, maxKey(cur), carry ? maxKey(carry.sets) : 0);
+  const sets = [];
+  let memo = '';
+  for (let i = 1; i <= n; i++) {
+    const x = cur[i], y = last ? last.sets[i] : null;
+    if (x && x[7] && !memo) memo = String(x[7]);
+    sets.push({ w: x ? x[5] : '', reps: x ? x[6] : '', rpe: x ? x[8] : '',
+      last: y ? (last.week === week - 1 ? '지난주 ' : last.week + '주차 ') + y[5] + ' × ' + y[6] + (y[8] !== '' ? ' @' + y[8] : '') : '' });
+  }
+  return { name: name, type: 'acc', rpeOn: name === '오버헤드 프레스', memo: memo, sets: sets };
+}
+function apiGetAcc(week, day, name) {
+  return buildAcc_(String(name), Number(day), Number(week), accTable_(), deloadWeeks_());
+}
+
+/* 앞으로 계속 바꾸기. q = { week, day, action: 'swap'|'add'|'remove', from, to, names: 지금 화면의 보조 종목들 } */
+function apiEditProgram(q) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const day = Number(q.day), week = Number(q.week);
+    const ex = exercises_().filter(function (x) { return x.name === q.to; })[0] || { t1: '', t2: '' };
+    if (q.action !== 'remove' && (!q.to || MAIN_LIFTS.indexOf(q.to) >= 0)) throw new Error('못 넣는 운동이야');
+    const sh = SpreadsheetApp.getActive().getSheetByName(PROG);
+    const p = program_().filter(function (x) { return x.day === day; })[0];
+    if (!p) throw new Error('Day를 못 찾았어');
+    const acc = p.items.filter(function (it) { return it.type === 'acc'; });
+    const has = acc.some(function (it) { return it.name === q.to; });
+    let target = acc.filter(function (it) { return it.name === q.from; })[0];
+    // 이번 주만 바꿔둔 걸 다시 영구로 바꾸는 경우: 화면에서 빠져 있는 원래 종목 자리를 씀
+    if (!target && q.action === 'swap') target = acc.filter(function (it) { return (q.names || []).indexOf(it.name) < 0 && it.name !== q.to; })[0];
+    if (q.action === 'swap' && target && !has) {
+      sh.getRange(target.row, 2).setValue(q.to);
+      sh.getRange(target.row, 5, 1, 2).setValues([[ex.t1, ex.t2]]);
+    } else if (q.action === 'remove') {
+      if (target) sh.getRange(target.row, 1, 1, 6).deleteCells(SpreadsheetApp.Dimension.ROWS);
+    } else if (!has) {
+      const lastRow = p.items[p.items.length - 1].row;
+      sh.getRange(lastRow + 1, 1, 1, 6).insertCells(SpreadsheetApp.Dimension.ROWS);
+      sh.getRange(lastRow, 1, 1, 6).copyTo(sh.getRange(lastRow + 1, 1, 1, 6), { formatOnly: true });
+      sh.getRange(lastRow + 1, 1, 1, 6).setValues([[p.items.length + 1, q.to, 3, '-', ex.t1, ex.t2]]);
+    }
+    SpreadsheetApp.flush();
+    programCache_ = null;
+    // 순서 번호 다시 매기기
+    const np = program_().filter(function (x) { return x.day === day; })[0];
+    np.items.forEach(function (it, i) { sh.getRange(it.row, 1).setValue(i + 1); });
+    // 이미 저장된 이번 주 이후 일지의 종목 목록도 맞춤
+    const j = SpreadsheetApp.getActive().getSheetByName(JOURNAL);
+    const jr = j.getRange(2, 1, Math.max(j.getLastRow() - 1, 1), 7).getValues();
+    jr.forEach(function (r, i) {
+      if (r[0] === '' || Number(r[0]) < week || dayNum_(r[3]) !== day || !r[6]) return;
+      let list = splitList_(r[6]);
+      if (q.action === 'add') { if (list.indexOf(q.to) < 0) list.push(q.to); }
+      else if (q.action === 'remove') list = list.filter(function (n) { return n !== q.from; });
+      else if (list.indexOf(q.to) < 0) list = list.map(function (n) { return n === q.from ? q.to : n; });
+      j.getRange(2 + i, 7).setValue(list.join(' / '));
+    });
+    SpreadsheetApp.flush();
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+function splitList_(s) { return String(s || '').split(' / ').map(function (x) { return x.trim(); }).filter(String); }
+
+/* ---------- 앱 화면(GitHub Pages)과 통신 ----------
+   배포: 유형 "웹 앱" / 실행: 나 / 액세스: 모든 사용자
+   비밀 키가 맞는 요청만 처리함. 화면은 여기서 내보내지 않음 (doGet에서 Index를 내보내면 키 없이 열리므로 금지) */
+const API = {
+  apiGetWeek: apiGetWeek, apiSaveWeek: apiSaveWeek, apiSetDeload: apiSetDeload, apiDashboard: apiDashboard, apiSetPain: apiSetPain,
+  apiGetAcc: apiGetAcc, apiEditProgram: apiEditProgram, apiAddExercise: apiAddExercise
+};
+function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function doGet() { return ContentService.createTextOutput('운동일지 연결용 주소야. 앱 화면에서 열어줘.'); }
+function doPost(e) {
+  try {
+    const q = JSON.parse(e.postData.contents);
+    const key = PropertiesService.getScriptProperties().getProperty('APP_KEY');
+    if (!key || typeof q.key !== 'string' || q.key !== key) return json_({ ok: false, auth: true, error: '연결 코드가 안 맞아' });
+    if (!Object.prototype.hasOwnProperty.call(API, q.fn)) return json_({ ok: false, error: '없는 기능이야' });
+    return json_({ ok: true, data: API[q.fn].apply(null, q.args || []) });
+  } catch (err) {
+    return json_({ ok: false, error: String((err && err.message) || err) });
+  }
+}
+function newKey_() {
+  const k = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+  PropertiesService.getScriptProperties().setProperty('APP_KEY', k);
+  return k;
+}
+function menuConnect() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt('앱 연결 코드', '배포할 때 나온 웹 앱 URL을 붙여넣어줘 (/exec로 끝나는 주소)', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  const url = r.getResponseText().trim();
+  if (!/^https:\/\/script\.google\.com\/[\w\/.-]+\/exec$/.test(url)) { ui.alert('/exec로 끝나는 웹 앱 URL이 아니야. 배포 관리에서 다시 복사해줘.'); return; }
+  const code = url + '#' + (PropertiesService.getScriptProperties().getProperty('APP_KEY') || newKey_());
+  ui.showModalDialog(HtmlService.createHtmlOutput('<p style="font:14px sans-serif">이걸 통째로 복사해서 폰 앱에 붙여넣어. 비밀번호 같은 거라 남한테 보여주면 안 돼.</p>' +
+    '<textarea readonly onclick="this.select()" style="width:100%;height:110px;font-size:13px">' + code + '</textarea>').setWidth(460).setHeight(220), '앱 연결 코드');
+}
+function menuResetKey() {
+  const ui = SpreadsheetApp.getUi();
+  if (ui.alert('앱 연결 끊기', '지금 연결된 폰에서 앱이 안 열리게 돼. 연결 코드를 다시 만들어서 넣어야 해. 계속할까?', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  newKey_();
+  ui.alert('끊었어. "앱 연결 코드 만들기"로 새 코드를 만들어줘.');
+}
+
+function iso_(d) {
+  return d instanceof Date ? Utilities.formatDate(d, SpreadsheetApp.getActive().getSpreadsheetTimeZone(), 'yyyy-MM-dd') : '';
+}
+function fromIso_(s) {
+  if (!s) return '';
+  // 시트 시간대로 해석해야 날짜가 하루 밀리지 않음
+  return Utilities.parseDate(String(s), SpreadsheetApp.getActive().getSpreadsheetTimeZone(), 'yyyy-MM-dd');
+}
+function e1rm_(w, reps, rpe) {
+  if (w === '' || reps === '' || rpe === '' || w === null || reps === null || rpe === null) return null;
+  return Math.round(Number(w) * (1 + (Number(reps) + 10 - Number(rpe)) / 30) * 10) / 10;
+}
+
+function readLogs_() {
+  const ss = SpreadsheetApp.getActive();
+  return {
+    main: readTable_(ss.getSheetByName(LOG), 12),
+    acc: accTable_()
+  };
+}
+
+function weekStartFor_(week, main) {
+  let maxW = 0, maxStart = null, own = null;
+  main.forEach(function (r) {
+    const w = Number(r[0]);
+    if (w === week && r[1] instanceof Date && (!own || r[1] < own)) own = r[1];
+    if (w > maxW && r[1] instanceof Date) { maxW = w; maxStart = r[1]; }
+    else if (w === maxW && r[1] instanceof Date && (!maxStart || r[1] < maxStart)) maxStart = r[1];
+  });
+  if (own) return own;
+  if (maxStart) return fromIso_(iso_(new Date(maxStart.getTime() + 7 * 86400000 * (week - maxW) + 43200000)));
+  const t = new Date(); t.setHours(0, 0, 0, 0);
+  return new Date(t.getTime() - ((t.getDay() + 6) % 7) * 86400000);
+}
+
+/* ---------- 일지: 컨디션 / 보조 노트 / 디로드 주차 ---------- */
+
+function journalRows_() {
+  ensureSetup_();
+  return readTable_(SpreadsheetApp.getActive().getSheetByName(JOURNAL), 7);
+}
+function saveJournal_(week, weekStart, date, day, cond, note, list) {
+  const keep = journalRows_().filter(function (r) { return !(Number(r[0]) === week && dayNum_(r[3]) === day); });
+  keep.push([week, weekStart, date, 'Day ' + day, cond || '', note || '', list.join(' / ')]);
+  keep.sort(function (a, b) { return (Number(a[0]) - Number(b[0])) || (dayNum_(a[3]) - dayNum_(b[3])); });
+  const j = SpreadsheetApp.getActive().getSheetByName(JOURNAL);
+  j.getRange(2, 1, Math.max(j.getLastRow() - 1, 1), 7).clearContent();
+  if (keep.length) j.getRange(2, 1, keep.length, 7).setValues(keep);
+}
+function deloadWeeks_() {
+  ensureSetup_();
+  const j = SpreadsheetApp.getActive().getSheetByName(JOURNAL);
+  return j.getRange(2, 8, Math.max(j.getLastRow() - 1, 1), 1).getValues()
+    .map(function (r) { return Number(r[0]); }).filter(function (w) { return w > 0; })
+    .sort(function (a, b) { return a - b; });
+}
+/* 마지막 디로드 다음 주가 블럭 1주차 */
+function blockInfo_(week) {
+  const list = deloadWeeks_();
+  const before = list.filter(function (w) { return w < week; });
+  const last = before.length ? before[before.length - 1] : 0;
+  return { deload: list.indexOf(week) >= 0, n: week - last, lastDeload: last };
+}
+function apiSetDeload(week, on) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    week = Number(week);
+    const list = deloadWeeks_().filter(function (w) { return w !== week; });
+    if (on) list.push(week);
+    list.sort(function (a, b) { return a - b; });
+    const j = SpreadsheetApp.getActive().getSheetByName(JOURNAL);
+    j.getRange(2, 8, Math.max(j.getLastRow() - 1, 1), 1).clearContent();
+    if (list.length) j.getRange(2, 8, list.length, 1).setValues(list.map(function (w) { return [w]; }));
+    SpreadsheetApp.flush();
+    return blockInfo_(week);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* 한 주차 데이터: 프로그램 틀 + 그 주 기록 + 지난주 기록 */
+function apiGetWeek(week) {
+  const logs = readLogs_();
+  let maxW = 0;
+  logs.main.forEach(function (r) { maxW = Math.max(maxW, Number(r[0])); });
+  if (!Number(week)) {
+    // 처음 열 때: 오늘이 마지막 기록 주 안이면 그 주, 지났으면 다음 주
+    const start = maxW ? weekStartFor_(maxW, logs.main) : null;
+    week = start && Date.now() < start.getTime() + 7 * 86400000 ? maxW : maxW + 1;
+  }
+  week = Math.max(1, Math.min(Number(week), maxW + 1));
+
+  const bRpe = Number(SpreadsheetApp.getActive().getSheetByName('사용법').getRange('B30').getValue()) || 7;
+  const journal = journalRows_().filter(function (r) { return Number(r[0]) === week; });
+  const deloads = deloadWeeks_();
+  const days = program_().map(function (p) {
+    let date = '';
+    const jr = journal.filter(function (r) { return dayNum_(r[3]) === p.day; })[0];
+    const items = p.items.filter(function (it) { return it.type === 'main'; }).map(function (it) {
+      const pick = function (w) {
+        return logs.main.filter(function (r) {
+          return Number(r[0]) === w && dayNum_(r[3]) === p.day && r[4] === it.name;
+        }).sort(function (a, b) { return Number(a[5]) - Number(b[5]); });
+      };
+      const cur = pick(week), prev = pick(week - 1);
+      cur.forEach(function (r) { if (!date && r[2] instanceof Date) date = iso_(r[2]); });
+      const n = Math.max(it.sets, cur.length);
+      const sets = [];
+      let memo = '';
+      for (let i = 0; i < n; i++) {
+        const c = cur[i], l = prev[i];
+        if (c && c[10] && !memo) memo = String(c[10]);
+        sets.push({
+          w: c ? c[6] : '', reps: c ? c[7] : '', rpe: c ? c[8] : '',
+          last: l ? (l[6] + ' × ' + l[7] + ' @' + l[8]) : '',
+          lastReps: l ? Number(l[7]) : null
+        });
+      }
+      return { name: it.name, type: 'main', auto: it.name !== '터치앤고 벤치', memo: memo, sets: sets };
+    });
+    // 보조 종목: 저장할 때 적어둔 그날 목록 → 없으면 프로그램. 이번 주 기록이 있는 종목은 빠짐없이 보여줌
+    const names = jr && jr[6] ? splitList_(jr[6]) : accNames_(p.day);
+    logs.acc.forEach(function (r) {
+      if (Number(r[0]) !== week || dayNum_(r[3]) !== p.day) return;
+      if (names.indexOf(r[4]) < 0) names.push(r[4]);
+      if (!date && r[2] instanceof Date) date = iso_(r[2]);
+    });
+    names.forEach(function (n) { items.push(buildAcc_(n, p.day, week, logs.acc, deloads)); });
+    if (!date && jr && jr[2] instanceof Date) date = iso_(jr[2]);
+    return { day: p.day, title: p.title, date: date, cond: jr ? Number(jr[4]) || null : null,
+      note: jr ? String(jr[5] || '') : '', items: items };
+  });
+  return {
+    week: week, maxWeek: maxW, weekStart: iso_(weekStartFor_(week, logs.main)),
+    saved: logs.main.some(function (r) { return Number(r[0]) === week; }) ||
+      logs.acc.some(function (r) { return Number(r[0]) === week; }),
+    backoffRpe: bRpe, block: blockInfo_(week), exercises: exercises_(), parts: PARTS, days: days
+  };
+}
+
+/* 저장: payload = { week, onlyDay, days: [{day, date, cond, note, items:[{name,type,memo, sets:[{w,reps,rpe}]}]}] } */
+function apiSaveWeek(payload) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const week = Number(payload.week);
+    const logs = readLogs_();
+    const weekStart = weekStartFor_(week, logs.main);
+    const mainNew = [], accNew = [];
+    (payload.days || []).forEach(function (d) {
+      const date = fromIso_(d.date);
+      (d.items || []).forEach(function (it) {
+        if (it.type === 'main') {
+          let memoUsed = false;
+          (it.sets || []).forEach(function (s, i) {
+            if (s.w === '' || s.reps === '' || s.rpe === '' || s.w === null || s.reps === null || s.rpe === null) return;
+            const memo = !memoUsed ? (it.memo || '') : '';
+            memoUsed = true;
+            mainNew.push([week, weekStart, date, 'Day ' + d.day, it.name, i + 1, Number(s.w), Number(s.reps), Number(s.rpe), memo]);
+          });
+        } else {
+          let memoUsed = false;
+          (it.sets || []).forEach(function (s, i) {
+            if (s.w === '' || s.reps === '' || s.w === null || s.reps === null) return;
+            const memo = !memoUsed ? (it.memo || '') : '';
+            memoUsed = true;
+            accNew.push([week, weekStart, date, 'Day ' + d.day, it.name, Number(s.w), Number(s.reps), memo,
+              s.rpe === '' || s.rpe === null || s.rpe === undefined ? '' : Number(s.rpe), i + 1]);
+          });
+        }
+      });
+    });
+    writeWeek_(week, mainNew, accNew, Number(payload.onlyDay) || 0);
+    (payload.days || []).forEach(function (d) {
+      saveJournal_(week, weekStart, fromIso_(d.date), Number(d.day), Number(d.cond) || 0, String(d.note || '').trim(),
+        (d.items || []).filter(function (it) { return it.type === 'acc'; }).map(function (it) { return it.name; }));
+    });
+    SpreadsheetApp.flush();
+    // 시트의 이번 주 탭이 같은 주차를 보고 있으면 새 기록으로 다시 불러옴
+    try { if (currentWeek_() === week) loadWeek_(week); } catch (e) {}
+    return { ok: true, main: mainNew.length, acc: accNew.length };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ---------- 대시보드 ---------- */
+
+/* 통증 체크는 일지 J:K에 [주차, 값]으로 저장. 0 안 아픔 / 1 한 번 / 2 같은 데 2번 연속 */
+function painSheet_() {
+  ensureSetup_();
+  const j = SpreadsheetApp.getActive().getSheetByName(JOURNAL);
+  if (j.getRange('J1').getValue() !== '통증 주차') {
+    j.getRange('J1:K1').setValues([['통증 주차', '통증 (0 없음, 1 한 번, 2 연속)']]).setFontWeight('bold');
+  }
+  return j;
+}
+function painRows_() {
+  const j = painSheet_();
+  return j.getRange(2, 10, Math.max(j.getLastRow() - 1, 1), 2).getValues().filter(function (r) { return Number(r[0]) > 0; });
+}
+function apiSetPain(week, value) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const rows = painRows_().filter(function (r) { return Number(r[0]) !== Number(week); });
+    if (value !== null && value !== '') rows.push([Number(week), Number(value)]);
+    rows.sort(function (a, b) { return Number(a[0]) - Number(b[0]); });
+    const j = painSheet_();
+    j.getRange(2, 10, Math.max(j.getLastRow() - 1, 1), 2).clearContent();
+    if (rows.length) j.getRange(2, 10, rows.length, 2).setValues(rows);
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+  return apiDashboard();
+}
+
+function round25_(v) { return Math.round(v / 2.5) * 2.5; }
+
+function apiDashboard() {
+  const ss = SpreadsheetApp.getActive();
+  const logs = readLogs_();
+  const deloads = deloadWeeks_();
+  const isDeload = function (w) { return deloads.indexOf(w) >= 0; };
+  let now = 0;
+  const sets = {};   // sets[종목][주차] = [{n, w, reps, rpe, e}]
+  MAIN_LIFTS.forEach(function (l) { sets[l] = {}; });
+  logs.main.forEach(function (r) {
+    const w = Number(r[0]), e = e1rm_(r[6], r[7], r[8]);
+    now = Math.max(now, w);
+    if (e === null || !sets[r[4]]) return;
+    (sets[r[4]][w] = sets[r[4]][w] || []).push({ n: Number(r[5]), w: Number(r[6]), reps: Number(r[7]), rpe: Number(r[8]), e: e });
+  });
+  MAIN_LIFTS.forEach(function (l) {
+    Object.keys(sets[l]).forEach(function (w) { sets[l][w].sort(function (a, b) { return a.n - b.n; }); });
+  });
+  const best = function (l, w) {
+    return sets[l][w] ? Math.max.apply(null, sets[l][w].map(function (s) { return s.e; })) : null;
+  };
+  const weeksOf = function (l, from, to) {
+    return Object.keys(sets[l]).map(Number).filter(function (w) { return w >= from && w <= to; }).sort(function (a, b) { return a - b; });
+  };
+  const deloadBefore = function (w) { return deloads.filter(function (d) { return d < w; }).pop() || 0; };
+
+  // 지금 블럭 (디로드 주면 방금 끝난 블럭)
+  const resting = isDeload(now);
+  const start = deloadBefore(now) + 1, end = resting ? now - 1 : now;
+  const prevEnd = start - 2, prevStart = prevEnd > 0 ? deloadBefore(start - 1) + 1 : 0;
+
+  const tested = ss.getSheetByName('대시보드').getRange('C9:E9').getValues()[0];
+  const testedOf = { '스쿼트': tested[0], '정지 벤치': tested[1], '데드리프트': tested[2] };
+  const lifts = MAIN_LIFTS.map(function (l) {
+    const all = weeksOf(l, 1, now), inB = weeksOf(l, start, end);
+    let top = null, topWeek = null;
+    all.forEach(function (w) { if (top === null || best(l, w) > top) { top = best(l, w); topWeek = w; } });
+    const first = inB.length ? inB[0] : null, last = inB.length ? inB[inB.length - 1] : null;
+    return {
+      name: l, first: first && best(l, first), last: last && best(l, last), lastWeek: last,
+      all: top, allWeek: topWeek, tested: Number(testedOf[l]) || null,
+      block: inB.map(function (w) { return { n: w - start + 1, week: w, e: best(l, w) }; }),
+      prev: prevStart ? weeksOf(l, prevStart, prevEnd).map(function (w) { return { n: w - prevStart + 1, week: w, e: best(l, w) }; }) : [],
+      trend: all.map(function (w) { return { week: w, e: best(l, w), deload: isDeload(w) }; })
+    };
+  });
+
+  // 디로드 점검
+  const drops = [], rpeUps = [], notDone = [];
+  MAIN_LIFTS.forEach(function (l) {
+    const w = weeksOf(l, start, end);
+    if (w.length >= 3) {
+      const t = w.slice(-3).map(function (x) { return best(l, x); });
+      if (t[0] > t[1] && t[1] > t[2]) drops.push({ name: l, v: t });
+    }
+    if (!sets[l][now]) notDone.push(l);
+    const a = sets[l][now - 1], b = sets[l][now];
+    if (!a || !b || now - 1 < start) return;
+    let up = null;
+    b.forEach(function (s) {
+      const same = function (x) { return x.w === s.w && x.reps === s.reps; };
+      const pr = a.filter(same).map(function (x) { return x.rpe; }), cr = b.filter(same).map(function (x) { return x.rpe; });
+      if (!pr.length) return;
+      const from = Math.min.apply(null, pr), to = Math.min.apply(null, cr);
+      if (to - from >= 1 && !up) up = { name: l, w: s.w, reps: s.reps, from: from, to: to };
+    });
+    if (up) rpeUps.push(up);
+  });
+  const painRow = painRows_().filter(function (r) { return Number(r[0]) === now; })[0];
+  const pain = painRow ? Number(painRow[1]) : null;
+  const n = now - start + 1;
+  let verdict;
+  if (resting) verdict = { level: 'rest', title: '지금은 디로드 주', text: '다음 주는 새 블럭 1주차야.' };
+  else if (drops.length || rpeUps.length >= 2 || pain === 2) verdict = { level: 'deload', title: '다음 주 디로드', text: '점검에 걸린 게 있어. 감기나 비행처럼 이유가 뻔한 주면 하락과 RPE는 무시해도 돼.' };
+  else if (n >= 6) verdict = { level: 'deload', title: '다음 주 디로드', text: '6주를 채웠으니까 상태가 좋아도 쉬어.' };
+  else if (n === 5 && (notDone.length || pain === null)) verdict = { level: 'wait', title: '아직 결론 전', text: '지금까지는 깨끗해. ' +
+    (notDone.length ? notDone.join(', ') + ' 하고 ' : '') + (pain === null ? '통증을 체크하면' : '나면') + ' 나와.' };
+  else if (n === 5) verdict = { level: 'go', title: '6주차까지 밀어도 돼', text: '걸린 게 없어. 그다음 주는 무조건 디로드야.' };
+  else verdict = { level: 'go', title: '계속 밀어', text: '걸린 게 없어. 5주차 끝나고 점검해.' };
+
+  // 다음에 들 무게
+  const next = MAIN_LIFTS.map(function (l) {
+    const w = weeksOf(l, start, end);
+    if (!w.length) return { name: l };
+    const lw = w[w.length - 1], s = sets[l][lw], top = s[0], single = l !== '터치앤고 벤치';
+    const when = lw < now && !resting ? '이번 주' : '다음 주';
+    const from = top.w + ' × ' + top.reps + ' @' + top.rpe;
+    const back = single ? s.slice(1) : s;
+    const avg = back.length ? back.reduce(function (a, x) { return a + x.w; }, 0) / back.length : top.w * 0.87;
+    const light = [round25_(avg * 0.85), round25_(avg * 0.9)];
+    if (resting) return { name: l, when: when, w: single ? top.w - 5 : top.w, diff: single ? -5 : 0, from: from, why: single ? '디로드 전보다 5kg 낮게' : '디로드 전 무게로', light: light };
+    let diff = 0, why = '유지';
+    if (!single) {
+      if (top.reps >= 8 && top.rpe <= 8) { diff = 2.5; why = '첫 세트 8회 달성'; }
+      else why = top.reps >= 8 ? 'RPE 8 이하로 8회면 증량' : '첫 세트 8회까지 유지';
+    } else if (top.reps !== 1) why = '싱글 기록이 없어서 유지';
+    else if (top.rpe <= 6.5 && l !== '정지 벤치') { diff = 5; why = 'RPE 6.5 이하'; }
+    else if (top.rpe <= 7) { diff = 2.5; why = 'RPE 7 이하'; }
+    else if (top.rpe >= 9) { diff = -2.5; why = 'RPE 9 이상'; }
+    else if (top.rpe >= 8.5) {
+      const p = sets[l][lw - 1];
+      if (p && lw - 1 >= start && p[0].reps === 1 && p[0].rpe >= 8.5) { diff = -2.5; why = 'RPE 8.5가 2주 연속'; }
+      else why = 'RPE 8.5라 유지';
+    } else why = 'RPE 7.5~8이라 유지';
+    return { name: l, when: when, w: top.w + diff, diff: diff, from: from, why: why, light: light };
+  });
+
+  // 부위별 세트: 이번 주에 적은 것 vs 프로그램 계획
+  const targets = {};
+  exercises_().forEach(function (x) { targets[x.name] = x; });
+  const cfg = ss.getSheetByName(PROG).getRange('I18:I20').getValues().map(function (r) { return Number(r[0]); });
+  const half = cfg[0] || 0.5, done = {}, plan = {};
+  const addTo = function (o, t, c) {
+    if (!t) return;
+    if (t.t1) o[t.t1] = (o[t.t1] || 0) + c;
+    String(t.t2 || '').split(',').forEach(function (p) { p = p.trim(); if (p) o[p] = (o[p] || 0) + c * half; });
+  };
+  program_().forEach(function (p) { p.items.forEach(function (it) { targets[it.name] = it; addTo(plan, it, it.sets); }); });
+  logs.main.forEach(function (r) { if (Number(r[0]) === now && r[8] !== '') addTo(done, targets[r[4]], 1); });
+  logs.acc.forEach(function (r) { if (Number(r[0]) === now) addTo(done, targets[r[4]], 1); });
+
+  return {
+    now: now, resting: resting, n: resting ? end - start + 1 : n, start: start, prevStart: prevStart, prevEnd: prevEnd,
+    lifts: lifts, check: { drops: drops, rpeUps: rpeUps, pain: pain }, verdict: verdict, next: next,
+    volume: { min: cfg[1] || 10, max: cfg[2] || 20, parts: PARTS.map(function (p) { return { name: p, done: done[p] || 0, plan: plan[p] || 0 }; }) }
+  };
+}
